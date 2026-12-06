@@ -153,7 +153,7 @@ footer{margin-top:2rem;color:#777;font-size:.85rem}
 <tbody>
 {{range .Buckets}}<tr>
 <td><input type="checkbox" name="bucket" value="{{.Name}}"></td>
-<td><code>{{.Name}}</code></td>
+<td><a href="/{{.Name}}/" target="_blank" rel="noreferrer"><code>{{.Name}}</code></a></td>
 <td class="num">{{.Files}}</td>
 <td class="num">{{bytes .Bytes}}</td>
 <td>{{.Modified.Format "2006-01-02 15:04"}}</td>

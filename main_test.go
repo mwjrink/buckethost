@@ -226,10 +226,45 @@ func TestZipRoundTrip(t *testing.T) {
 	}
 	defer pr.Body.Close()
 	page, _ := io.ReadAll(pr.Body)
-	if pr.StatusCode != http.StatusOK || !strings.Contains(string(page), word) ||
+	if pr.StatusCode != http.StatusOK || !strings.Contains(string(page), `href="/`+word+`/"`) ||
 		!strings.Contains(string(page), `name="bucket"`) {
-		t.Fatalf("admin page missing bucket: %d", pr.StatusCode)
+		t.Fatalf("admin page missing bucket link: %d", pr.StatusCode)
 	}
+
+	resp, data = getPublic(t, srv, "/"+word+"/")
+	if resp.StatusCode != http.StatusOK || string(data) != "<h1>hello</h1>" {
+		t.Fatalf("public index: %d %q", resp.StatusCode, data)
+	}
+	resp, data = getPublic(t, srv, "/"+word+"/css/site.css")
+	if resp.StatusCode != http.StatusOK || string(data) != "body{color:red}" {
+		t.Fatalf("public asset: %d %q", resp.StatusCode, data)
+	}
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	rr, err := noRedirect.Get(srv.URL + "/" + word)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr.Body.Close()
+	if rr.StatusCode != http.StatusMovedPermanently || rr.Header.Get("Location") != "/"+word+"/" {
+		t.Fatalf("bucket redirect: %d %q", rr.StatusCode, rr.Header.Get("Location"))
+	}
+}
+
+func getPublic(t *testing.T, srv *httptest.Server, path string) (*http.Response, []byte) {
+	t.Helper()
+	resp, err := http.Get(srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, data
 }
 
 func TestGeneratedListingAndOverwrite(t *testing.T) {
@@ -246,6 +281,9 @@ func TestGeneratedListingAndOverwrite(t *testing.T) {
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Fatalf("listing content-type: %q", ct)
+	}
+	if !strings.Contains(string(data), `href="/`+word+`/notes.txt"`) {
+		t.Fatalf("listing has no link: %q", data)
 	}
 
 	resp, body = postWrite(t, srv, buildZip(t, map[string]string{"index.html": "v2"}), "application/zip", "", word)

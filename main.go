@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -109,6 +110,9 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("POST /write", a.handleWrite)
 	mux.HandleFunc("GET /ls", a.handleList)
 	mux.HandleFunc("GET /get", a.handleGet)
+	mux.HandleFunc("GET /{word}", a.handlePublicRedirect)
+	mux.HandleFunc("GET /{word}/{$}", a.handlePublic)
+	mux.HandleFunc("GET /{word}/{path...}", a.handlePublic)
 	mux.HandleFunc("GET /{$}", a.adminOnly(a.handleAdminPage))
 	mux.HandleFunc("POST /admin/delete", a.adminOnly(a.handleAdminDelete))
 	mux.HandleFunc("POST /admin/cleanup", a.adminOnly(a.handleAdminCleanup))
@@ -225,7 +229,6 @@ func (a *app) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	root := a.bucketDir(word)
 	xp := strings.TrimSpace(r.Header.Get("X-Path"))
 	if xp == "" || xp == "/" {
 		xp = "index.html"
@@ -235,30 +238,69 @@ func (a *app) handleGet(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid path")
 		return
 	}
+	a.serveBucketPath(w, r, word, rel, true)
+}
 
+func (a *app) handlePublicRedirect(w http.ResponseWriter, r *http.Request) {
+	word := r.PathValue("word")
+	if !validWord(word) || !a.bucketExists(word) {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/"+word+"/", http.StatusMovedPermanently)
+}
+
+func (a *app) handlePublic(w http.ResponseWriter, r *http.Request) {
+	word := r.PathValue("word")
+	if !validWord(word) || !a.bucketExists(word) {
+		http.NotFound(w, r)
+		return
+	}
+	rel := r.PathValue("path")
+	if rel == "" {
+		rel = "index.html"
+	}
+	rel, err := sanitizeRel(rel)
+	if err != nil {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
+	a.serveBucketPath(w, r, word, rel, false)
+}
+
+func (a *app) serveBucketPath(w http.ResponseWriter, r *http.Request, word, rel string, api bool) {
+	fail := func(status int, msg string) {
+		if api {
+			httpError(w, status, msg)
+			return
+		}
+		http.Error(w, msg, status)
+	}
+
+	root := a.bucketDir(word)
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		httpError(w, http.StatusInternalServerError, "storage error")
+		fail(http.StatusInternalServerError, "storage error")
 		return
 	}
 	full := filepath.Join(realRoot, filepath.FromSlash(rel))
 	realFull, err := filepath.EvalSymlinks(full)
 	if err != nil {
 		if rel == "index.html" {
-			a.serveListing(w, r, realRoot, realRoot)
+			a.serveListing(w, r, word, realRoot, realRoot)
 			return
 		}
-		httpError(w, http.StatusNotFound, "not found")
+		fail(http.StatusNotFound, "not found")
 		return
 	}
 	if !within(realRoot, realFull) {
-		httpError(w, http.StatusNotFound, "not found")
+		fail(http.StatusNotFound, "not found")
 		return
 	}
 
 	fi, err := os.Stat(realFull)
 	if err != nil {
-		httpError(w, http.StatusNotFound, "not found")
+		fail(http.StatusNotFound, "not found")
 		return
 	}
 	if fi.IsDir() {
@@ -267,11 +309,11 @@ func (a *app) handleGet(w http.ResponseWriter, r *http.Request) {
 			a.serveFile(w, r, idx, idxInfo)
 			return
 		}
-		a.serveListing(w, r, realRoot, realFull)
+		a.serveListing(w, r, word, realRoot, realFull)
 		return
 	}
 	if !fi.Mode().IsRegular() {
-		httpError(w, http.StatusNotFound, "not found")
+		fail(http.StatusNotFound, "not found")
 		return
 	}
 	a.serveFile(w, r, realFull, fi)
@@ -291,7 +333,7 @@ func (a *app) serveFile(w http.ResponseWriter, r *http.Request, name string, fi 
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
-func (a *app) serveListing(w http.ResponseWriter, r *http.Request, root, dir string) {
+func (a *app) serveListing(w http.ResponseWriter, r *http.Request, word, root, dir string) {
 	type entry struct {
 		Name string
 		Size int64
@@ -317,14 +359,15 @@ func (a *app) serveListing(w http.ResponseWriter, r *http.Request, root, dir str
 
 	var b strings.Builder
 	b.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><title>bucket listing</title>")
-	b.WriteString("<style>body{font:14px/1.5 ui-monospace,monospace;max-width:48rem;margin:2rem auto;padding:0 1rem}ul{list-style:none;padding:0}li{margin:.2rem 0}span{color:#666}</style>")
+	b.WriteString("<style>body{font:14px/1.5 ui-monospace,monospace;max-width:48rem;margin:2rem auto;padding:0 1rem}ul{list-style:none;padding:0}li{margin:.2rem 0}span{color:#666}a{color:#0645ad}</style>")
 	b.WriteString("</head><body><h1>bucket listing</h1><ul>")
 	if len(entries) == 0 {
 		b.WriteString("<li>empty</li>")
 	}
 	for _, e := range entries {
-		fmt.Fprintf(&b, `<li>%s <span>%s · %s</span></li>`,
-			html.EscapeString(e.Name), fmtBytes(e.Size), e.Mod.Format("2006-01-02 15:04"))
+		fmt.Fprintf(&b, `<li><a href="%s">%s</a> <span>%s · %s</span></li>`,
+			html.EscapeString(bucketHref(word, e.Name)), html.EscapeString(e.Name),
+			fmtBytes(e.Size), e.Mod.Format("2006-01-02 15:04"))
 	}
 	b.WriteString("</ul></body></html>")
 
@@ -333,6 +376,14 @@ func (a *app) serveListing(w http.ResponseWriter, r *http.Request, root, dir str
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	io.WriteString(w, b.String())
+}
+
+func bucketHref(word, rel string) string {
+	parts := strings.Split(rel, "/")
+	for i, s := range parts {
+		parts[i] = url.PathEscape(s)
+	}
+	return "/" + word + "/" + strings.Join(parts, "/")
 }
 
 func (a *app) writeErr(w http.ResponseWriter, err error) {
